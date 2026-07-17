@@ -168,6 +168,20 @@ class AgentCoreTrainer(RayPPOTrainer):
         self.actor_rollout_wg = all_wg[str(actor_role)]
         self.actor_rollout_wg.init_model()
 
+        # Swap in the ECHO loss (stock ppo_loss + env-token CE) when enabled.
+        echo_cfg = self.config.actor_rollout_ref.actor.get("echo", None)
+        if echo_cfg is not None and echo_cfg.get("enable", False):
+            if self.config.actor_rollout_ref.actor.get("distillation", {}).get("enable", False):
+                raise NotImplementedError(
+                    "ECHO cannot be combined with distillation mode: both replace the actor loss_fn."
+                )
+            from functools import partial
+
+            from agentcore_rl_toolkit.backends.verl.losses import echo_ppo_loss
+
+            actor_config = omega_conf_to_dataclass(self.config.actor_rollout_ref.actor)
+            self.actor_rollout_wg.set_loss_fn(partial(echo_ppo_loss, config=actor_config))
+
         if self.ref_in_actor:
             self.ref_policy_wg = self.actor_rollout_wg
 
@@ -232,6 +246,10 @@ class AgentCoreTrainer(RayPPOTrainer):
                 batch_padded.batch["reward_tensor"][idx] = 0.0
                 if "response_mask" in batch_padded.batch:
                     batch_padded.batch["response_mask"][idx] = 0
+                if "env_mask" in batch_padded.batch:
+                    batch_padded.batch["env_mask"][idx] = 0
+                if "env_token_count" in batch_padded.batch:
+                    batch_padded.batch["env_token_count"][idx] = 0.0
                 if "rollout_log_probs" in batch_padded.batch:
                     batch_padded.batch["rollout_log_probs"][idx] = -100.0
 

@@ -60,6 +60,10 @@ python3 -m agentcore_rl_toolkit.backends.verl.main \
     actor_rollout_ref.actor.kl_loss_coef=0.001 \
     actor_rollout_ref.actor.kl_loss_type=low_var_kl \
     actor_rollout_ref.actor.entropy_coeff=0 \
+    `# ECHO: auxiliary CE on tool-result/observation tokens (microsoft/echo-rl).` \
+    `# Set enable=true to train; lambda productive range 0.01-0.05. Watch actor/echo_env_loss.` \
+    actor_rollout_ref.actor.echo.enable=false \
+    actor_rollout_ref.actor.echo.env_loss_coeff=0.05 \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.rollout.tensor_model_parallel_size=2 \
     actor_rollout_ref.rollout.name=vllm \

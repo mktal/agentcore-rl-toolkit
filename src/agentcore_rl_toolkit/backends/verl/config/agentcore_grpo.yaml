@@ -31,6 +31,16 @@ actor_rollout_ref:
     # where one trajectory may produce multiple sequences.
     ppo_mini_steps: 1
 
+    # ECHO (Environment Cross-entropy Hybrid Objective, microsoft/echo-rl):
+    # auxiliary next-token CE on environment/observation tokens (tool results),
+    # added to the policy loss as `env_loss_coeff * L_Env`. Same forward pass
+    # as the policy gradient, so it is nearly free. Off by default.
+    echo:
+      _target_: agentcore_rl_toolkit.backends.verl.config.EchoConfig
+      enable: false
+      # The paper's lambda; productive range 0.01-0.05.
+      env_loss_coeff: 0.05
+
   rollout:
     # Override the default RolloutConfig target with our subclass that knows
     # about the `agentcore` field.

@@ -309,3 +309,25 @@ response = client.create_agent_runtime(
     roleArn='arn:aws:iam::123456789012:role/AgentRuntimeRole'
 )
 ```
+
+## ECHO Objective (Optional)
+
+The verl backend supports ECHO (Environment Cross-entropy Hybrid Objective,
+[microsoft/echo-rl](https://github.com/microsoft/echo-rl)): an auxiliary
+next-token cross-entropy loss on the environment/observation tokens (tool
+results) interleaved into multi-turn responses. Standard GRPO conditions on
+those tokens but never trains on them; ECHO turns them into a free
+world-modeling signal that also improves the policy, using the same forward
+pass as the policy loss (near-zero extra compute).
+
+Enable it with two flags in `run_agentcore_grpo.sh`:
+
+```bash
+actor_rollout_ref.actor.echo.enable=true \
+actor_rollout_ref.actor.echo.env_loss_coeff=0.05 \
+```
+
+`env_loss_coeff` is the paper's lambda; the productive range is 0.01-0.05
+(too high and the policy can drift toward trivially predictable tool outputs).
+Watch the `actor/echo_env_loss` metric: it should be positive and decline
+before plateauing while `actor/pg_loss` behaves as usual.

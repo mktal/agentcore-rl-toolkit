@@ -15,12 +15,17 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from .trace import BaseTrace, Status, TraceRecord
 
 logger = logging.getLogger(__name__)
+
+# ECHO env-target filter: maps (response-region token_ids, full env_mask O) to a
+# subset mask O' of the same length -- e.g. to drop structured harness preambles
+# the model memorizes quickly. The |O| normalizer is computed before filtering.
+EnvMaskFilter = Callable[[list[int], list[int]], list[int]]
 
 
 # ===========================================================================
@@ -166,6 +171,10 @@ class _SampleBuilder:
         self._fork_threshold = fork_threshold
         self.tokens: list[int] = []
         self.loss_mask: list[int] = []
+        # Environment/observation tokens (prompt tails: tool results, user
+        # follow-ups) -- the ECHO auxiliary-loss targets. Complement of
+        # loss_mask over prompt-tail spans; 0 on everything model-emitted.
+        self.env_mask: list[int] = []
         self.logprobs: list[float] = []
         self.last_response_start_idx: int | None = None
         self.leading_prompt_len: int = 0
@@ -202,13 +211,15 @@ class _SampleBuilder:
 
         is_first_turn = self.last_response_start_idx is None
 
-        # --- append this turn's prompt tail (loss_mask=0) ---
+        # --- append this turn's prompt tail (loss_mask=0, env_mask=1) ---
         if kind is DriftKind.REALIGN:
             self._align_to_prompt(turn.prompt_ids)  # drop the drifted tail, re-append from prompt
         else:  # CLEAN: held tokens are an exact prefix of prompt_ids; append the tail beyond them
-            self._append_tokens(turn.prompt_ids[len(self.tokens) :], loss_mask=0)
+            self._append_tokens(turn.prompt_ids[len(self.tokens) :], loss_mask=0, env_mask=1)
 
         # --- append this turn's generated response (loss_mask=1 unless re-emitted as context) ---
+        # env_mask=0 either way: even a re-emitted (trained=False) response is the
+        # model's own prior output, not an environment observation.
         self.last_response_start_idx = len(self.tokens)
         self._append_tokens(
             turn.output_ids, loss_mask=int(trained), logprobs=turn.output_log_probs if trained else None
@@ -220,34 +231,58 @@ class _SampleBuilder:
     def _align_to_prompt(self, prompt_ids: list[int]) -> None:
         """Heal REALIGN drift by overwriting the most-recent response span with
         ``prompt_ids`` as loss_mask=0: the drifted tokens carry no signal, and re-appending
-        from the prompt keeps the builder contiguous. Earlier turns are untouched."""
+        from the prompt keeps the builder contiguous. Earlier turns are untouched.
+
+        The realigned span also gets env_mask=0 (excluded from the ECHO targets AND
+        from the |O| normalizer): it is a re-tokenized copy of the model's own
+        response, not an environment observation, and it sits exactly where
+        re-tokenization drift makes position alignment suspect."""
         response_start = self.last_response_start_idx
         tail = prompt_ids[response_start:]
         self.tokens[response_start:] = tail
         self.loss_mask[response_start:] = [0] * len(tail)
+        self.env_mask[response_start:] = [0] * len(tail)
         self.logprobs[response_start:] = [0.0] * len(tail)
 
-    def _append_tokens(self, ids: list[int], *, loss_mask: int, logprobs: list[float] | None = None) -> None:
+    def _append_tokens(
+        self, ids: list[int], *, loss_mask: int, env_mask: int = 0, logprobs: list[float] | None = None
+    ) -> None:
         self.tokens.extend(ids)
         self.loss_mask.extend([loss_mask] * len(ids))
+        self.env_mask.extend([env_mask] * len(ids))
         self.logprobs.extend(logprobs if logprobs else [0.0] * len(ids))
 
     def has_trained_response(self) -> bool:
         return any(self.loss_mask[self.leading_prompt_len :])
 
     def to_sample(
-        self, base_sample: BaseTrace, extra_metadata: dict[str, Any] | None, max_sample_tokens: int = 0
+        self,
+        base_sample: BaseTrace,
+        extra_metadata: dict[str, Any] | None,
+        max_sample_tokens: int = 0,
+        env_mask_filter: EnvMaskFilter | None = None,
     ) -> TraceRecord:
         """Emit the accumulated tokens as one ``TraceRecord``, stripping the first-turn
-        prompt so loss_mask / logprobs cover only the response region."""
+        prompt so loss_mask / logprobs / env_mask cover only the response region.
+
+        ``env_token_count`` (the ECHO |O| normalizer) is fixed BEFORE
+        ``env_mask_filter`` subsets the trainable targets O', so filtering scales
+        the env loss down instead of renormalizing it over fewer tokens."""
         start = self.leading_prompt_len  # first-turn prompt stripped; response region starts here
         tokens = list(self.tokens)
         loss_mask = self.loss_mask
+        env_mask = self.env_mask
         logprobs = self.logprobs
         if max_sample_tokens and len(tokens) > max_sample_tokens:
             tokens = tokens[:max_sample_tokens]
             loss_mask = loss_mask[:max_sample_tokens]
+            env_mask = env_mask[:max_sample_tokens]
             logprobs = logprobs[:max_sample_tokens]
+        env_mask = env_mask[start:]
+        env_token_count = sum(env_mask)
+        if env_mask_filter is not None:
+            env_mask = env_mask_filter(tokens[start:], env_mask)
+            assert len(env_mask) == len(loss_mask) - start, "env_mask_filter must preserve mask length"
         md = dict(extra_metadata or {})
         return TraceRecord(
             token_ids=tokens,
@@ -259,6 +294,8 @@ class _SampleBuilder:
             response="",
             metadata=md,
             status=Status.COMPLETED,
+            env_mask=env_mask,
+            env_token_count=env_token_count,
         )
 
 
@@ -268,8 +305,14 @@ class _SampleBuilder:
 
 
 class TrajectoryManager:
-    def __init__(self, *, fork_threshold_tokens: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        fork_threshold_tokens: int | None = None,
+        env_mask_filter: EnvMaskFilter | None = None,
+    ) -> None:
         self._fork_threshold: int = 1024 if fork_threshold_tokens is None else fork_threshold_tokens
+        self._env_mask_filter = env_mask_filter
         self._trees: dict[str, MessageNode] = {}
         self._turn_count: dict[str, int] = {}
 
@@ -496,13 +539,14 @@ class TrajectoryManager:
             "ill_formed": ill_formed,
         }
         return [
-            builder.to_sample(base_sample, md, max_sample_tokens)
+            builder.to_sample(base_sample, md, max_sample_tokens, env_mask_filter=self._env_mask_filter)
             for builder in self._split_chain_into_builders(chain)
             if builder.has_trained_response()
         ]
 
 
 __all__ = [
+    "EnvMaskFilter",
     "MessageNode",
     "TrajectoryManager",
     "TurnRecord",

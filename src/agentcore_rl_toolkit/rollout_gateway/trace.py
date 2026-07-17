@@ -62,6 +62,13 @@ class TraceRecord:
     response: str = ""
     metadata: dict = field(default_factory=dict)
     status: Status = Status.COMPLETED
+    # ECHO fields (see backends.verl.losses): ``env_mask`` marks
+    # environment/observation tokens O' over the response region (aligned with
+    # ``loss_mask``); ``env_token_count`` is the FULL observation-token count
+    # |O| used as the loss normalizer, so an O' subset scales the loss down
+    # rather than renormalizing. ``None`` means the producer didn't track it.
+    env_mask: list[int] | None = None
+    env_token_count: int = 0
 
     # Off-policy / MoE fields (weight_version, routed_experts) are intentionally
     # omitted for now; add them as optional fields if a consumer needs them.

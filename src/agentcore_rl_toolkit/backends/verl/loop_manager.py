@@ -284,7 +284,13 @@ class AgentCoreLoopManager:
             row.prompt   = step[0].prompt_ids
             row.response = step[0].resp + delta_obs_1 + step[1].resp + ...
             row.mask     = [1*len(step[0].resp), 0*len(delta_obs_1), 1*len(step[1].resp), ...]
+            row.env_mask = [0*len(step[0].resp), 1*len(delta_obs_1), 0*len(step[1].resp), ...]
             row.logprobs = [lp_0, 0.0 * len(delta_obs_1), lp_1, ...]
+
+        ``env_mask`` marks environment/observation tokens (the delta-obs
+        spans: tool results the model conditioned on but did not emit) and is
+        the complement of ``response_mask`` over those spans. It is consumed
+        by the ECHO auxiliary loss (see ``losses.echo_ppo_loss``).
 
         When a step's prompt is NOT a prefix-extension (e.g., context
         compression), we close the current segment and start a new one.
@@ -304,6 +310,7 @@ class AgentCoreLoopManager:
                 "prompt_ids": prompt,
                 "response_ids": list(action),
                 "response_mask": [1] * len(action),
+                "env_mask": [0] * len(action),
                 "response_logprobs": list(action_lp),
                 "full_seq": list(prompt) + list(action),
             }
@@ -328,6 +335,8 @@ class AgentCoreLoopManager:
                 seg["response_ids"].extend(action)
                 seg["response_mask"].extend([0] * len(delta_obs))
                 seg["response_mask"].extend([1] * len(action))
+                seg["env_mask"].extend([1] * len(delta_obs))
+                seg["env_mask"].extend([0] * len(action))
                 seg["response_logprobs"].extend([0.0] * len(delta_obs))
                 seg["response_logprobs"].extend(action_lp)
                 seg["full_seq"].extend(delta_obs)
@@ -341,6 +350,24 @@ class AgentCoreLoopManager:
             s.pop("full_seq", None)
         return segments
 
+    @staticmethod
+    def _derive_env_mask(seg: dict) -> tuple[list[int], int]:
+        """Derive the trainable env-token mask O' and the full |O| normalizer.
+
+        Returns ``(env_mask, env_token_count)`` where ``env_mask`` marks the
+        observation tokens the ECHO loss trains on (O') and
+        ``env_token_count`` is the FULL observation-token count |O| used as
+        the per-sequence normalizer. Default: O' = O (train on all
+        observation tokens).
+
+        Override to exclude structured harness preambles (e.g. rule-based
+        warning blocks the model memorizes quickly) from O'. Keep returning
+        the full |O| count so that subsetting O' scales the env loss down
+        instead of renormalizing it over fewer tokens.
+        """
+        env_full = seg["env_mask"]
+        return list(env_full), sum(env_full)
+
     def _post_process_rollout_data(self, rollout_data_batch: list[dict]) -> DataProto:
         """Post-process raw rollout data to segment-level DataProto format.
 
@@ -353,6 +380,8 @@ class AgentCoreLoopManager:
         prompts: list[torch.Tensor] = []
         responses: list[torch.Tensor] = []
         response_masks: list[torch.Tensor] = []
+        env_masks: list[torch.Tensor] = []
+        env_token_counts: list[int] = []
         prompt_lengths: list[int] = []
         response_lengths: list[int] = []
         rollout_logprobs: list[torch.Tensor] = []
@@ -395,10 +424,13 @@ class AgentCoreLoopManager:
                 raw_logprobs = seg["response_logprobs"]
 
                 is_last = seg_idx == num_segments - 1
+                env_mask, env_token_count = self._derive_env_mask(seg)
 
                 prompts.append(torch.tensor(raw_prompt_ids, dtype=torch.long))
                 responses.append(torch.tensor(raw_response_ids, dtype=torch.long))
                 response_masks.append(torch.tensor(raw_mask, dtype=torch.long))
+                env_masks.append(torch.tensor(env_mask, dtype=torch.long))
+                env_token_counts.append(env_token_count)
                 prompt_lengths.append(len(raw_prompt_ids))
                 response_lengths.append(len(raw_response_ids))
                 rollout_logprobs.append(torch.tensor(raw_logprobs, dtype=torch.float32))
@@ -444,6 +476,14 @@ class AgentCoreLoopManager:
         )
         response_mask_batch = _pad_sequence_to_length(response_mask_batch, response_dim, 0, left_pad=False)
 
+        # Env/observation mask (ECHO): right-pad with 0
+        env_mask_batch = torch.nn.utils.rnn.pad_sequence(
+            env_masks,
+            batch_first=True,
+            padding_value=0,
+        )
+        env_mask_batch = _pad_sequence_to_length(env_mask_batch, response_dim, 0, left_pad=False)
+
         # Rollout log probs: right-pad with -100.0 (sentinel for padded positions)
         logprobs_batch = torch.nn.utils.rnn.pad_sequence(
             rollout_logprobs,
@@ -488,6 +528,8 @@ class AgentCoreLoopManager:
                 "prompts": prompts_batch,
                 "responses": responses_batch,
                 "response_mask": response_mask_batch.long(),
+                "env_mask": env_mask_batch.long(),
+                "env_token_count": torch.tensor(env_token_counts, dtype=torch.float32),
                 "input_ids": input_ids,
                 "attention_mask": attention_mask,
                 "position_ids": position_ids,

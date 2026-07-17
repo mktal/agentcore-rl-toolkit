@@ -59,6 +59,9 @@ def test_single_turn_strips_leading_prompt():
     assert r.reward == 2.0
     assert r.rollout_id == "ep"
     assert r.status is Status.COMPLETED
+    # single turn: no environment tokens (initial prompt is stripped, not env)
+    assert r.env_mask == [0, 0]
+    assert r.env_token_count == 0
 
 
 def test_clean_multiturn_masks_observation():
@@ -81,6 +84,9 @@ def test_clean_multiturn_masks_observation():
     # response region (leading [1,2,3] stripped): 4,5 trained; 6 obs; 7 trained
     assert r.loss_mask == [1, 1, 0, 1]
     assert r.logprobs == [-0.1, -0.2, 0.0, -0.3]
+    # env_mask is the complement of loss_mask on the observation span only
+    assert r.env_mask == [0, 0, 1, 0]
+    assert r.env_token_count == 1
     # rollout_id falls back to index when base has none
     assert r.rollout_id == 0
 
@@ -131,6 +137,61 @@ def test_get_trajectory_consumes_session():
     assert not mgr.has_session("s")
     # second call returns empty
     assert mgr.get_trajectory("s", base_sample=BaseTrace(index=0)) == []
+
+
+def test_realign_span_excluded_from_env_mask():
+    """A REALIGN-healed span is the model's own re-tokenized response, not an
+    environment observation: env_mask=0 everywhere and excluded from |O|."""
+    mgr = TrajectoryManager()
+    mgr.record_turn(
+        "s",
+        turn=TurnRecord(prompt_ids=[1, 2, 3], output_ids=[4, 5], finish_reason="stop"),
+        prompt_messages=[_um("hi")],
+        response_message=_am("a"),
+    )
+    # Turn 2 prompt drifts inside the response span ([4,5] -> [4,9]) and adds obs [6]
+    mgr.record_turn(
+        "s",
+        turn=TurnRecord(prompt_ids=[1, 2, 3, 4, 9, 6], output_ids=[7], finish_reason="stop"),
+        prompt_messages=[_um("hi"), _am("a"), _um("more")],
+        response_message=_am("b"),
+    )
+    r = mgr.get_trajectory("s", base_sample=BaseTrace(index=0))[0]
+    assert r.token_ids == [1, 2, 3, 4, 9, 6, 7]
+    # realigned span [4,9,6] is loss_mask=0; only the new output [7] trains
+    assert r.loss_mask == [0, 0, 0, 1]
+    assert r.env_mask == [0, 0, 0, 0]
+    assert r.env_token_count == 0
+
+
+def test_env_mask_filter_scales_not_renormalizes():
+    """env_mask_filter subsets the trainable targets O', but env_token_count
+    keeps the FULL |O| so the env loss scales down instead of renormalizing."""
+
+    def drop_first_env_token(token_ids, env_mask):
+        out = list(env_mask)
+        out[out.index(1)] = 0
+        return out
+
+    mgr = TrajectoryManager(env_mask_filter=drop_first_env_token)
+    mgr.record_turn(
+        "s",
+        turn=TurnRecord(prompt_ids=[1, 2, 3], output_ids=[4, 5], finish_reason="stop"),
+        prompt_messages=[_um("hi")],
+        response_message=_am("a"),
+    )
+    # CLEAN extension with a two-token observation [6, 8]
+    mgr.record_turn(
+        "s",
+        turn=TurnRecord(prompt_ids=[1, 2, 3, 4, 5, 6, 8], output_ids=[7], finish_reason="stop"),
+        prompt_messages=[_um("hi"), _am("a"), _um("more")],
+        response_message=_am("b"),
+    )
+    r = mgr.get_trajectory("s", base_sample=BaseTrace(index=0))[0]
+    assert r.loss_mask == [1, 1, 0, 0, 1]
+    assert r.env_mask == [0, 0, 0, 1, 0]  # first obs token filtered out of O'
+    assert sum(r.env_mask) == 1
+    assert r.env_token_count == 2  # |O| unchanged by the filter
 
 
 def test_ill_formed_propagates_to_metadata():
